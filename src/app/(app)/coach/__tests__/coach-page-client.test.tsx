@@ -51,7 +51,7 @@ const runningTurn = (): Turn => ({
 /** Scripted backend: each test sets what the coach endpoints answer. */
 let turnStatus: Turn | Error;
 let serverMessages: StoredMessage[];
-let chatResponse: () => Promise<Response>;
+let chatResponse: (body: { request_id?: string }) => Promise<Response>;
 let buildResponse: (body: { plan_id?: string }) => Promise<Response>;
 let serverPlans: Record<string, { id: string; is_active: boolean; generation_status: string }>;
 
@@ -79,7 +79,7 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
     return json({ turn: turnStatus });
   }
   if (url.startsWith("/api/coach/messages")) return json({ messages: serverMessages });
-  if (url.startsWith("/api/coach/chat")) return chatResponse();
+  if (url.startsWith("/api/coach/chat")) return chatResponse(JSON.parse(String(init?.body)));
   if (url.startsWith("/api/coach/build")) return buildResponse(JSON.parse(String(init?.body)));
   if (url.startsWith("/api/plans/")) {
     const plan = serverPlans[url.slice("/api/plans/".length)];
@@ -564,6 +564,46 @@ describe("CoachPageClient reconnect", () => {
     expect(await screen.findByText("Run easy today.", {}, { timeout: 6000 })).toBeInTheDocument();
     expect(alertMock).not.toHaveBeenCalled();
   }, 15000);
+
+  it("shows the original reply when a re-sent message was already answered", async () => {
+    // The first copy arrived and was answered while the app was in the
+    // background; the phone only reported the request as failed on return.
+    const requestIds: (string | undefined)[] = [];
+    chatResponse = async (body) => {
+      requestIds.push(body.request_id);
+      if (requestIds.length === 1) {
+        turnStatus = doneTurn;
+        serverMessages = [USER_MSG, FINISHED_REPLY];
+        throw new TypeError("Load failed");
+      }
+      return new Response(JSON.stringify({ error: "already answered" }), { status: 409 });
+    };
+    renderPage();
+    await sendMessage("What should I run?");
+
+    expect(await screen.findByText("Run easy today.", {}, { timeout: 6000 })).toBeInTheDocument();
+    expect(requestIds).toHaveLength(2);
+    expect(requestIds[0]).toEqual(expect.any(String));
+    expect(requestIds[1]).toBe(requestIds[0]);
+    expect(screen.getAllByText("What should I run?")).toHaveLength(1);
+    expect(alertMock).not.toHaveBeenCalled();
+  }, 15000);
+
+  it("gives each new message its own request id", async () => {
+    const requestIds: (string | undefined)[] = [];
+    chatResponse = async (body) => {
+      requestIds.push(body.request_id);
+      return new Response(sseBody([sse({ type: "done", message_id: `m${requestIds.length}` })]), {
+        status: 200,
+      });
+    };
+    renderPage();
+    await sendMessage("What should I run?");
+    await waitFor(() => expect(screen.getByRole("textbox")).not.toBeDisabled());
+    await sendMessage("What should I run?");
+    await waitFor(() => expect(requestIds).toHaveLength(2));
+    expect(requestIds[1]).not.toBe(requestIds[0]);
+  });
 
   it("still shows the coach's own error message", async () => {
     const errorEvent = `event: error\ndata: ${JSON.stringify({ type: "error", error: "Too long" })}\n\n`;

@@ -4,8 +4,7 @@ import { todayIso } from "@/lib/dates";
 import { sseResponse } from "@/lib/sse-server";
 import type { ChatRequestBody } from "@/server/coach/types";
 import { requireUser } from "@/lib/api-auth";
-import { getTurnStatus } from "@/server/coach/turn-status";
-import { isTurnStale } from "@/lib/turn-poll";
+import { claimTurn } from "@/server/coach/turn-status";
 
 export const maxDuration = 300;
 
@@ -31,12 +30,17 @@ export async function POST(req: Request): Promise<Response> {
   const today = todayIso(user.preferences?.timezone);
   const planId: string | null = body.plan_id ?? null;
 
-  // One turn at a time per conversation. The app retries a message whose
-  // request was dropped (a phone does this when the app is backgrounded), and
-  // if the first attempt did arrive, the retry must not start a second reply.
-  const turn = await getTurnStatus(user.userId, planId);
-  if (turn?.status === "running" && !isTurnStale(turn.status, turn.started_at, Date.now())) {
-    return NextResponse.json({ error: "a reply is already in progress" }, { status: 409 });
+  // One turn at a time per conversation. The app also re-sends a message whose
+  // request looked dropped (a phone does this when the app is backgrounded).
+  // If the first copy did arrive, the re-send must not start a second reply,
+  // even when the first reply has already finished.
+  const requestId =
+    typeof body.request_id === "string" && body.request_id.length <= 64 ? body.request_id : null;
+  if (!(await claimTurn(user.userId, planId, requestId))) {
+    return NextResponse.json(
+      { error: "this message is already being answered, or a reply is in progress" },
+      { status: 409 }
+    );
   }
 
   return sseResponse(
@@ -49,6 +53,6 @@ export async function POST(req: Request): Promise<Response> {
       planFileId: body.plan_file_id,
       today,
     }),
-    { userId: user.userId, planId }
+    { userId: user.userId, planId, claimed: true }
   );
 }

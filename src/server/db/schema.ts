@@ -279,6 +279,9 @@ export const coachTurns = pgTable(
     plan_id: uuid("plan_id").references(() => plans.id, { onDelete: "cascade" }),
     status: coachTurnStatusEnum("status").notNull().default("running"),
     error_message: text("error_message"),
+    // The app's id for the message that started this turn. A re-sent copy of
+    // that message carries the same id, so the server can recognize it.
+    request_id: text("request_id"),
     started_at: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
     updated_at: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

@@ -1,0 +1,1 @@
+ALTER TABLE "coach_turn" ADD COLUMN "request_id" text;

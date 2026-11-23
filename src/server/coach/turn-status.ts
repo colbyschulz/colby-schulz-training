@@ -1,7 +1,8 @@
 import "server-only";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, not, sql } from "drizzle-orm";
 import { db } from "@/server/db";
 import { coachTurns } from "@/server/db/schema";
+import { TURN_STALE_MS } from "@/lib/turn-poll";
 
 export type CoachTurnStatus = "running" | "done" | "error";
 
@@ -62,6 +63,54 @@ export async function upsertTurnStatus(
         set,
       });
   }
+}
+
+/**
+ * Starts a turn for this conversation if it may start, in one statement so two
+ * requests arriving together can't both get in. It may not while another turn
+ * is still running (and not stale), or when `requestId` is the message that
+ * started the latest turn: the app re-sends a message whose request looked
+ * dropped, and the first copy may have arrived and even been answered already.
+ * Returns whether the turn was claimed.
+ */
+export async function claimTurn(
+  userId: string,
+  planId: string | null,
+  requestId: string | null
+): Promise<boolean> {
+  const now = new Date();
+  const staleBefore = new Date(now.getTime() - TURN_STALE_MS);
+  const busy = and(eq(coachTurns.status, "running"), gt(coachTurns.started_at, staleBefore));
+  const setWhere = requestId
+    ? and(not(busy!), sql`${coachTurns.request_id} is distinct from ${requestId}`)
+    : not(busy!);
+  const set = {
+    status: "running" as const,
+    error_message: null,
+    request_id: requestId,
+    started_at: now,
+    updated_at: now,
+  };
+  const rows = await db
+    .insert(coachTurns)
+    .values({ user_id: userId, plan_id: planId, ...set })
+    .onConflictDoUpdate(
+      planId
+        ? {
+            target: [coachTurns.user_id, coachTurns.plan_id],
+            targetWhere: sql`${coachTurns.plan_id} is not null`,
+            set,
+            setWhere,
+          }
+        : {
+            target: [coachTurns.user_id],
+            targetWhere: sql`${coachTurns.plan_id} is null`,
+            set,
+            setWhere,
+          }
+    )
+    .returning({ id: coachTurns.id });
+  return rows.length > 0;
 }
 
 /**

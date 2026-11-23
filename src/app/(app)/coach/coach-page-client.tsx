@@ -90,9 +90,10 @@ function whenVisible(): Promise<void> {
 /**
  * Starts a coach turn, trying once more if the request is dropped before the
  * server answers. A phone does that to a request in flight when the app goes
- * to the background, and often to the first one after it comes back. If the
- * first attempt did arrive, the server answers the second with 409 and the
- * page follows the turn already under way.
+ * to the background, and often to the first one after it comes back. The body
+ * is sent unchanged, request id included, so if the first attempt did arrive
+ * the server answers the second with 409 (even when the reply has already
+ * finished) and the page follows or reloads the turn already under way.
  */
 async function postTurn(url: string, body: string, signal: AbortSignal): Promise<Response> {
   const post = () =>
@@ -507,6 +508,9 @@ export function CoachPageClient({
           from_label: fromLabel,
           plan_file_id: planFileId ?? undefined,
           plan_id: planId ?? null,
+          // A re-send carries the same id, so the server can tell it apart
+          // from the athlete saying the same thing again.
+          request_id: crypto.randomUUID(),
         }),
         controller.signal
       );

@@ -5,7 +5,12 @@ import { upsertTurnStatus } from "@/server/coach/turn-status";
 import { athleteMessage } from "@/server/coach/errors";
 import { SSE_HEADERS, sseEvent } from "./sse";
 
-export type TurnTracking = { userId: string; planId: string | null };
+export type TurnTracking = {
+  userId: string;
+  planId: string | null;
+  /** The route already marked the turn running (see claimTurn). */
+  claimed?: boolean;
+};
 
 export function sseResponse(gen: AsyncIterable<SSEEvent>, turnTracking?: TurnTracking): Response {
   const enc = new TextEncoder();
@@ -15,7 +20,7 @@ export function sseResponse(gen: AsyncIterable<SSEEvent>, turnTracking?: TurnTra
   const drained = (async () => {
     let settled = false;
     try {
-      if (turnTracking) {
+      if (turnTracking && !turnTracking.claimed) {
         await upsertTurnStatus(turnTracking.userId, turnTracking.planId, "running", null);
       }
       for await (const event of gen) {

@@ -61,6 +61,8 @@ export type ChatRequestBody = {
   from_label?: string; // e.g. "Threshold — 2026-09-10" when opened from a workout sheet
   plan_file_id?: string;
   plan_id?: string | null;
+  /** The app's id for this message, the same on a re-send of it. */
+  request_id?: string;
 };
 
 export type BuildRequestBody = {

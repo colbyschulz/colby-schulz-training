@@ -4,10 +4,11 @@ vi.mock("next/server", async (importOriginal) => {
   const actual = await importOriginal<typeof import("next/server")>();
   return { ...actual, after: vi.fn() };
 });
-const mockGetTurnStatus = vi.fn();
+const mockClaimTurn = vi.fn();
+const mockUpsertTurnStatus = vi.fn();
 vi.mock("@/server/coach/turn-status", () => ({
-  upsertTurnStatus: vi.fn().mockResolvedValue(undefined),
-  getTurnStatus: (...args: unknown[]) => mockGetTurnStatus(...args),
+  upsertTurnStatus: (...args: unknown[]) => mockUpsertTurnStatus(...args),
+  claimTurn: (...args: unknown[]) => mockClaimTurn(...args),
 }));
 
 const mockAuth = vi.fn();
@@ -24,7 +25,8 @@ describe("POST /api/coach/chat", () => {
   beforeEach(() => {
     mockAuth.mockReset();
     mockRunCoach.mockReset();
-    mockGetTurnStatus.mockReset().mockResolvedValue(null);
+    mockClaimTurn.mockReset().mockResolvedValue(true);
+    mockUpsertTurnStatus.mockReset().mockResolvedValue(undefined);
   });
 
   it("returns 401 if not authenticated", async () => {
@@ -82,39 +84,53 @@ describe("POST /api/coach/chat", () => {
     expect(text).toContain(JSON.stringify({ type: "done", message_id: "m1" }));
   });
 
-  it("refuses a second message while a reply is still in progress", async () => {
+  it("claims the turn with the message's request id and doesn't mark it running twice", async () => {
     mockAuth.mockResolvedValue({ user: { id: "u1" } });
-    mockGetTurnStatus.mockResolvedValue({
-      status: "running",
-      error_message: null,
-      started_at: new Date(),
-    });
+    mockRunCoach.mockReturnValue(
+      (async function* () {
+        yield { type: "done" as const, message_id: "m1" };
+      })()
+    );
     const req = new Request("http://test/api/coach/chat", {
       method: "POST",
-      body: JSON.stringify({ message: "Are you there?", plan_id: "p1" }),
+      body: JSON.stringify({ message: "Hi", plan_id: "p1", request_id: "r1" }),
+    });
+    const res = await POST(req);
+    await res.text();
+
+    expect(mockClaimTurn).toHaveBeenCalledWith("u1", "p1", "r1");
+    expect(mockUpsertTurnStatus).not.toHaveBeenCalledWith("u1", "p1", "running", null);
+    expect(mockUpsertTurnStatus).toHaveBeenCalledWith("u1", "p1", "done", null);
+  });
+
+  it("refuses the message when the turn can't be claimed", async () => {
+    // A reply is still running, or this is a re-send of a message already taken.
+    mockAuth.mockResolvedValue({ user: { id: "u1" } });
+    mockClaimTurn.mockResolvedValue(false);
+    const req = new Request("http://test/api/coach/chat", {
+      method: "POST",
+      body: JSON.stringify({ message: "Are you there?", plan_id: "p1", request_id: "r1" }),
     });
     const res = await POST(req);
 
     expect(res.status).toBe(409);
-    expect(mockGetTurnStatus).toHaveBeenCalledWith("u1", "p1");
     expect(mockRunCoach).not.toHaveBeenCalled();
   });
 
-  it("accepts a message when the earlier reply was cut off long ago", async () => {
+  it("claims without a request id when the app sends none or a malformed one", async () => {
     mockAuth.mockResolvedValue({ user: { id: "u1" } });
-    mockGetTurnStatus.mockResolvedValue({
-      status: "running",
-      error_message: null,
-      started_at: new Date(Date.now() - 60 * 60 * 1000),
-    });
     mockRunCoach.mockReturnValue((async function* () {})());
-    const req = new Request("http://test/api/coach/chat", {
-      method: "POST",
-      body: JSON.stringify({ message: "Try again" }),
-    });
-    const res = await POST(req);
-
-    expect(res.status).toBe(200);
-    expect(mockRunCoach).toHaveBeenCalledTimes(1);
+    for (const request_id of [undefined, 42, "x".repeat(65)]) {
+      const req = new Request("http://test/api/coach/chat", {
+        method: "POST",
+        body: JSON.stringify({ message: "Hi", request_id }),
+      });
+      await POST(req);
+    }
+    expect(mockClaimTurn.mock.calls).toEqual([
+      ["u1", null, null],
+      ["u1", null, null],
+      ["u1", null, null],
+    ]);
   });
 });
