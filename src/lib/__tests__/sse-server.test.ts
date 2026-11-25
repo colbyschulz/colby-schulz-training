@@ -95,6 +95,26 @@ describe("sseResponse", () => {
     );
   });
 
+  it("ends the stream at done while the generator carries on with later work", async () => {
+    let release: (() => void) | undefined;
+    let finishedLaterWork = false;
+    async function* withLaterWork(): AsyncGenerator<SSEEvent> {
+      yield { type: "done", message_id: "m1" };
+      await new Promise<void>((resolve) => (release = resolve));
+      finishedLaterWork = true;
+    }
+    const res = sseResponse(withLaterWork(), { userId: "u1", planId: "p1" });
+    const text = await readAll(res);
+
+    expect(text).toContain("event: done");
+    expect(finishedLaterWork).toBe(false);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    release!();
+    await capturedTask;
+    expect(finishedLaterWork).toBe(true);
+    expect(mockUpsertTurnStatus).toHaveBeenLastCalledWith("u1", "p1", "done", null);
+  });
+
   it("keeps draining the generator to completion after the client cancels", async () => {
     let yielded = 0;
     async function* slowGen(): AsyncGenerator<SSEEvent> {

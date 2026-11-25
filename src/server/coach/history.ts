@@ -53,14 +53,26 @@ const ALLOWED_BLOCK_TYPES = new Set([
   "code_execution_tool_result",
   "bash_code_execution_tool_result",
   "text_editor_code_execution_tool_result",
+  // The summary of older turns, first in history once a conversation is compacted.
+  "compaction",
 ]);
 
-// One-hour cache entries. Coach conversations are human-paced — the athlete
-// replies minutes to hours later — so the default 5-minute TTL was almost
-// always cold by the next message and the whole history was re-billed at full
-// price. The 1h write costs 2x (vs 1.25x) and pays for itself on the first
-// prevented miss.
+// Five-minute cache entries for chat. The calls inside one chat turn come
+// seconds apart, so they hit. Between turns the athlete usually comes back
+// hours later, past even a one-hour entry, and a one-hour write costs 2x the
+// input price against 1.25x for five minutes. Measured in Nov 2026: more than
+// half of the athlete's messages came over an hour after the previous one, so
+// the longer entry cost more than it saved. Summarizing older history
+// (compaction.ts) keeps what a cold turn has to write small.
+export const CACHE_5M = { type: "ephemeral" } as const;
+// One-hour entries for builds: a single build call can write for minutes, and
+// a five-minute entry could lapse before the next call in the same turn.
 export const CACHE_1H = { type: "ephemeral", ttl: "1h" } as const;
+export type CacheControl = typeof CACHE_5M | typeof CACHE_1H;
+
+// Compaction: older turns replaced by a summary block (see compaction.ts). Sent
+// on every request, because any request carrying the block needs it.
+export const COMPACTION_BETA = "compact-2026-09-04";
 
 // Opus 5.5 returns its notes between tool calls as thinking blocks, which come
 // back empty by default. "updates" returns those notes as text and keeps its
@@ -73,6 +85,9 @@ export const INTERRUPTED_NOTE = "This part of the response was interrupted befor
 // message exists (a tool_result message counts), then kept in the history at no
 // input cost.
 export const CLEAR_AT_BETA = "mid-conversation-system-clear-at-2026-08-21";
+
+/** Betas every coach request sends. */
+export const COACH_BETAS = [THINKING_UPDATES_BETA, CLEAR_AT_BETA, COMPACTION_BETA] as const;
 
 /** A `role: "system"` message inside `messages`. The SDK doesn't type these yet. */
 export type TurnScopedSystemMessage = {
@@ -234,7 +249,7 @@ export function dropMisplacedSystemMessages(msgs: CoachMessage[]): CoachMessage[
 }
 
 /** A "human" turn: a user message carrying at least one text block (not just tool results). */
-function isHumanMessage(m: CoachMessage): boolean {
+export function isHumanMessage(m: CoachMessage): boolean {
   if (m.role !== "user") return false;
   if (typeof m.content === "string") return true;
   return m.content.some((b) => (b as { type: string }).type === "text");
@@ -274,13 +289,27 @@ export function compactOlderHistory(messages: CoachMessage[]): CoachMessage[] {
 }
 
 /**
+ * Stored history to the messages a request sends. Every request, the summary
+ * request included, goes through this one path, so a message is sent the same
+ * way each time.
+ */
+export function prepareHistory(messages: CoachMessage[]): CoachMessage[] {
+  return compactOlderHistory(
+    dropMisplacedSystemMessages(sanitizeMessages(stripUnknownToolBlocks(messages)))
+  );
+}
+
+/**
  * Put a cache breakpoint near the end of history so repeated calls in a tool
  * loop (and the next turn) don't re-charge the stable part. It goes on the
  * last block of the user message before a trailing turn-scoped system message,
  * which can't carry one, or otherwise on the message before the newest one.
  * We already cache the system prompt; this covers the rest.
  */
-export function withCacheBreakpoint(messages: CoachMessage[]): CoachMessage[] {
+export function withCacheBreakpoint(
+  messages: CoachMessage[],
+  cache: CacheControl = CACHE_5M
+): CoachMessage[] {
   if (messages.length < 2) return messages;
   let target: number;
   if (isSystemMessage(messages[messages.length - 1])) {
@@ -300,7 +329,7 @@ export function withCacheBreakpoint(messages: CoachMessage[]): CoachMessage[] {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const last = content[content.length - 1] as any;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    content[content.length - 1] = { ...last, cache_control: CACHE_1H } as any;
+    content[content.length - 1] = { ...last, cache_control: cache } as any;
     out[target] = { ...m, content };
   }
   return out;

@@ -77,6 +77,12 @@ vi.mock("@/server/coach/messages", () => ({
   loadModelHistory: (...args: unknown[]) => mockLoadHistory(...args),
 }));
 
+const mockCompact = vi.fn();
+vi.mock("../compaction", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../compaction")>()),
+  compactConversation: (...args: unknown[]) => mockCompact(...args),
+}));
+
 // ---------------------------------------------------------------------------
 // Anthropic mock
 // ---------------------------------------------------------------------------
@@ -250,7 +256,7 @@ describe("runCoach", () => {
     // appendMessage called for the user message, its recent training, and the reply
     expect(mockAppendMessage.mock.calls.map((c) => c[1])).toEqual(["user", "system", "assistant"]);
 
-    // Chat route: chat model, adaptive thinking, explicit effort, 1h cache on system.
+    // Chat route: chat model, adaptive thinking, explicit effort, 5-minute cache on system.
     const params = mockStream.mock.calls[0][0] as {
       model: string;
       thinking: { type: string };
@@ -262,11 +268,11 @@ describe("runCoach", () => {
     expect(mockStream.mock.calls[0][1]).toEqual({
       headers: {
         "anthropic-beta":
-          "thinking-display-updates-2026-08-18,mid-conversation-system-clear-at-2026-08-21",
+          "thinking-display-updates-2026-08-18,mid-conversation-system-clear-at-2026-08-21,compact-2026-09-04",
       },
     });
     expect(params.output_config).toEqual({ effort: "xhigh" });
-    expect(params.system[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(params.system[0].cache_control).toEqual({ type: "ephemeral" });
 
     // The planned-vs-actual block goes in a turn-scoped system message after
     // the athlete's message, not in the message itself.
@@ -281,6 +287,86 @@ describe("runCoach", () => {
         text: "<recent_training>\nRecent training — planned vs actual (stub)\n</recent_training>",
       },
     ]);
+  });
+
+  function replyStream(usage: Record<string, number>) {
+    return {
+      [Symbol.asyncIterator]: async function* () {
+        yield { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hi" } };
+        yield { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } };
+      },
+      finalMessage: vi.fn().mockResolvedValue({
+        id: "msg-api",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "Hi" }],
+        usage,
+      }),
+    };
+  }
+
+  it("summarizes older history after the reply once the conversation is large", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    mockStream.mockReturnValue(
+      replyStream({ input_tokens: 2_000, cache_read_input_tokens: 85_000, output_tokens: 1_000 })
+    );
+    const order: string[] = [];
+    mockCompact.mockImplementation(async () => {
+      order.push("compact");
+    });
+
+    const { runCoach } = await import("../runner");
+    for await (const e of runCoach({ userId: "u1", message: "Hi", planId: "plan-1", today: "2026-04-26" })) {
+      order.push(e.type);
+    }
+
+    expect(order.slice(-2)).toEqual(["done", "compact"]);
+    expect(mockCompact).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: "u1",
+        planId: "plan-1",
+        tools: [],
+        deadline: expect.any(Number),
+      })
+    );
+    // Logged before the summary starts, so the turn's timing excludes it.
+    expect(
+      logSpy.mock.calls.some(([line]) => typeof line === "string" && line.includes('"coach_turn"'))
+    ).toBe(true);
+    logSpy.mockRestore();
+  });
+
+  it("leaves a small conversation whole", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    mockStream.mockReturnValue(replyStream({ input_tokens: 2_000, cache_read_input_tokens: 20_000 }));
+    const { runCoach } = await import("../runner");
+    await collectEvents(runCoach({ userId: "u1", message: "Hi", today: "2026-04-26" }));
+    logSpy.mockRestore();
+    expect(mockCompact).not.toHaveBeenCalled();
+  });
+
+  it("writes notes out only when they differ from the newest copy in view", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { runCoach } = await import("../runner");
+
+    // No copy in view yet: written out in full.
+    mockStream.mockReturnValue(replyStream({}));
+    await collectEvents(runCoach({ userId: "u1", message: "Hi", today: "2026-04-26" }));
+    const first = (mockAppendMessage.mock.calls[0][2] as { text: string }[])[0].text;
+    expect(first).toContain("<general_coach_notes>\nathlete is strong\n</general_coach_notes>");
+
+    // The same notes already in view: not repeated.
+    selectCallCount = 0;
+    mockAppendMessage.mockClear();
+    mockLoadHistory.mockResolvedValue([
+      { id: "m1", role: "user", content: [{ type: "text", text: first }], created_at: new Date() },
+      { id: "m2", role: "assistant", content: [{ type: "text", text: "Hi" }], created_at: new Date() },
+    ]);
+    mockStream.mockReturnValue(replyStream({}));
+    await collectEvents(runCoach({ userId: "u1", message: "Again", today: "2026-04-26" }));
+    const second = (mockAppendMessage.mock.calls[0][2] as { text: string }[])[0].text;
+    logSpy.mockRestore();
+    expect(second).toContain("General coach notes: unchanged");
+    expect(second).not.toContain("athlete is strong");
   });
 
   it("uses the build model with high effort on cold-start builds and skips recent training", async () => {
@@ -321,10 +407,13 @@ describe("runCoach", () => {
       model: string;
       output_config?: { effort?: string };
       max_tokens: number;
+      system: { cache_control?: unknown }[];
     };
     expect(params.model).toBe("claude-test-build");
     expect(params.output_config).toEqual({ effort: "high" });
     expect(params.max_tokens).toBe(32000);
+    // A build call can write for minutes, so its entries outlast five minutes.
+    expect(params.system[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
     expect(mockFetchRecentTraining).not.toHaveBeenCalled();
   });
 

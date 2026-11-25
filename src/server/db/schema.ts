@@ -265,6 +265,11 @@ export const messages = pgTable(
     // Anthropic content-block array. Preserves text + tool_use + tool_result + thinking blocks.
     content: jsonb("content").notNull(),
     created_at: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    // Set only on a summary row (an assistant message holding one compaction
+    // block): the created_at of the last message it summarizes. The model sees
+    // the newest summary and the messages after this point; the chat on screen
+    // never shows summary rows.
+    compacted_through: timestamp("compacted_through", { withTimezone: true }),
   },
   (t) => [index("message_user_plan_created_idx").on(t.user_id, t.plan_id, t.created_at)]
 );

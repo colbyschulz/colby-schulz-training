@@ -12,6 +12,8 @@ export type StoredMessage = {
   plan_id: string | null;
   content: ContentBlock[];
   created_at: Date;
+  /** Set only on a summary row: the last message it covers (see messages.ts). */
+  compacted_through?: Date | null;
 };
 
 export type ToolName =

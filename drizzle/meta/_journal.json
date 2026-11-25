@@ -99,6 +99,13 @@
       "when": 1795393391366,
       "tag": "0013_coach_turn_request_id",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1795613042434,
+      "tag": "0014_message_compacted_through",
+      "breakpoints": true
     }
   ]
 }

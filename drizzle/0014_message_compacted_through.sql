@@ -1,0 +1,1 @@
+ALTER TABLE "message" ADD COLUMN "compacted_through" timestamp with time zone;

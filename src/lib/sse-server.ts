@@ -27,6 +27,13 @@ export function sseResponse(gen: AsyncIterable<SSEEvent>, turnTracking?: TurnTra
         if (!clientGone) {
           try {
             controller!.enqueue(enc.encode(sseEvent(event)));
+            // The turn is over for the athlete. Close now: the generator may
+            // still do work afterwards (summarizing older history), and the
+            // app treats the end of the stream as the end of the turn.
+            if (event.type === "done" || event.type === "error") {
+              clientGone = true;
+              controller!.close();
+            }
           } catch {
             clientGone = true;
           }

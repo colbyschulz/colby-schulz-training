@@ -12,8 +12,8 @@ import {
   COACH_CHAT_MAX_TOKENS,
   COACH_BUILD_MAX_TOKENS,
 } from "./anthropic";
-import { COACH_SYSTEM_PROMPT } from "./system-prompt";
-import { renderContextPrefix, renderRecentTrainingMessage } from "./context";
+import { renderContextPrefix, renderRecentTrainingMessage, notesInView } from "./context";
+import { COMPACT_AT_TOKENS, coachSystemBlocks, compactConversation } from "./compaction";
 import { routeLabel } from "@/lib/route-label";
 import { loadModelHistory, appendMessage } from "./messages";
 import { getTools, getColdStartTools, HANDLERS, summarizeToolResult } from "./tools/index";
@@ -29,18 +29,16 @@ import type { Anthropic } from "@anthropic-ai/sdk";
 import type { StravaPreload } from "./strava-preload";
 import {
   DEEP_PLANNING_TOOL,
-  CACHE_1H,
   THINKING_DISPLAY_UPDATES,
-  THINKING_UPDATES_BETA,
-  CLEAR_AT_BETA,
+  COACH_BETAS,
+  CACHE_1H,
+  CACHE_5M,
+  type CacheControl,
   INTERRUPTED_NOTE,
   type CoachMessage,
   toCoachMessages,
   turnScopedSystemMessage,
-  stripUnknownToolBlocks,
-  sanitizeMessages,
-  dropMisplacedSystemMessages,
-  compactOlderHistory,
+  prepareHistory,
   withCacheBreakpoint,
   deepPlanningCarriedOver,
 } from "./history";
@@ -52,6 +50,7 @@ function routeConfig(route: Route): {
   model: string;
   max_tokens: number;
   effort: "high" | "xhigh";
+  cache: CacheControl;
 } {
   switch (route) {
     case "build":
@@ -59,17 +58,29 @@ function routeConfig(route: Route): {
         model: COACH_BUILD_MODEL,
         max_tokens: COACH_BUILD_MAX_TOKENS,
         effort: COACH_BUILD_EFFORT,
+        cache: CACHE_1H,
       };
     case "deep":
+      // Same cache entries as chat, so escalating mid-turn keeps reading them.
       return {
         model: COACH_DEEP_MODEL,
         max_tokens: COACH_BUILD_MAX_TOKENS,
         effort: COACH_DEEP_EFFORT,
+        cache: CACHE_5M,
       };
     default:
-      return { model: COACH_MODEL, max_tokens: COACH_CHAT_MAX_TOKENS, effort: COACH_CHAT_EFFORT };
+      return {
+        model: COACH_MODEL,
+        max_tokens: COACH_CHAT_MAX_TOKENS,
+        effort: COACH_CHAT_EFFORT,
+        cache: CACHE_5M,
+      };
   }
 }
+
+// The chat and build routes' maxDuration, less a margin for the work around
+// the turn (auth, the turn claim, the status write).
+const INVOCATION_LIMIT_MS = 285_000;
 
 /** Date of a plan's first workout, or null while it has none. */
 async function firstWorkoutDate(planId: string): Promise<string | null> {
@@ -131,6 +142,8 @@ export async function* runCoach(input: RunInput): AsyncGenerator<SSEEvent> {
   const sawOutput = () => {
     timing.firstOutputMs ??= Date.now() - turnStart;
   };
+  // Set when the finished turn leaves the conversation large enough to summarize.
+  let compactTools: Anthropic.Messages.ToolUnion[] | null = null;
 
   try {
     // 1. Load user context (units + coach_notes + active plan summary)
@@ -278,6 +291,8 @@ export async function* runCoach(input: RunInput): AsyncGenerator<SSEEvent> {
       coldStartBuild,
       coldStartPlanId: coldStartBuild ? planId : null,
       deepPlanning: route === "deep",
+      coachNotesShown: notesInView(priorMessages, "general", coachNotes),
+      planNotesShown: notesInView(priorMessages, "plan", planCoachNotes),
     });
 
     // 4. Persist user message, then the planned-vs-actual block as a
@@ -296,22 +311,10 @@ export async function* runCoach(input: RunInput): AsyncGenerator<SSEEvent> {
 
     // 5. Reload full history
     const rawMessages = toCoachMessages(await loadModelHistory(userId, planId));
-    const anthropicMessages = compactOlderHistory(
-      dropMisplacedSystemMessages(sanitizeMessages(stripUnknownToolBlocks(rawMessages)))
-    );
+    const anthropicMessages = prepareHistory(rawMessages);
 
     // 6. Call Anthropic SDK with streaming
     const client = getAnthropic();
-
-    // System prompt with cache_control at end (1h TTL; see CACHE_1H).
-    const systemBlocks: Anthropic.Messages.TextBlockParam[] = [
-      {
-        type: "text",
-        text: COACH_SYSTEM_PROMPT,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        cache_control: CACHE_1H as any,
-      },
-    ];
 
     // Read before compaction, which can shorten older tool inputs.
     buildProgress = latestBuildProgress(rawMessages);
@@ -325,6 +328,7 @@ export async function* runCoach(input: RunInput): AsyncGenerator<SSEEvent> {
     let currentMessages: CoachMessage[] = [...anthropicMessages];
     let assistantMessageId = "";
     let apiCalls = 0;
+    let contextTokens = 0;
 
     while (true) {
       const cfg = routeConfig(route);
@@ -343,12 +347,12 @@ export async function* runCoach(input: RunInput): AsyncGenerator<SSEEvent> {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           thinking: THINKING_DISPLAY_UPDATES as any,
           output_config: { effort: cfg.effort },
-          system: systemBlocks,
+          system: coachSystemBlocks(cfg.cache),
           tools,
           // Turn-scoped system messages aren't in the SDK's types yet.
-          messages: withCacheBreakpoint(currentMessages) as Anthropic.MessageParam[],
+          messages: withCacheBreakpoint(currentMessages, cfg.cache) as Anthropic.MessageParam[],
         },
-        { headers: { "anthropic-beta": `${THINKING_UPDATES_BETA},${CLEAR_AT_BETA}` } }
+        { headers: { "anthropic-beta": COACH_BETAS.join(",") } }
       );
 
       // Track tool use blocks being built: index -> partial block
@@ -407,6 +411,14 @@ export async function* runCoach(input: RunInput): AsyncGenerator<SSEEvent> {
       // Usage logging — the only ground truth for cost and cache health.
       // cache_read_input_tokens should dominate input_tokens on a warm loop.
       const usage = (finalMsg.usage ?? {}) as unknown as Record<string, unknown>;
+      // What the next request will carry, roughly: everything this one read plus
+      // what it wrote. Decides whether older history is summarized after the turn.
+      contextTokens = [
+        usage.input_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens,
+        usage.output_tokens,
+      ].reduce<number>((sum, n) => sum + (typeof n === "number" ? n : 0), 0);
       console.log(
         JSON.stringify({
           evt: "coach_usage",
@@ -586,6 +598,8 @@ export async function* runCoach(input: RunInput): AsyncGenerator<SSEEvent> {
     }
 
     timing.outcome = "done";
+    // Builds are left whole: their progress is read back from earlier tool calls.
+    if (!coldStartBuild && contextTokens >= COMPACT_AT_TOKENS) compactTools = tools;
     yield { type: "done", message_id: assistantMessageId };
   } catch (err) {
     // The athlete gets a message written for them; the real error goes to the log.
@@ -624,5 +638,18 @@ export async function* runCoach(input: RunInput): AsyncGenerator<SSEEvent> {
         }
       }
     }
+  }
+
+  // The athlete already has the reply (the stream closes on "done"), so the
+  // summary is written while nobody waits. It sits outside the turn's try:
+  // nothing here may turn a finished turn into a failed one.
+  if (compactTools) {
+    await compactConversation({
+      userId,
+      planId,
+      system: coachSystemBlocks(),
+      tools: compactTools,
+      deadline: turnStart + INVOCATION_LIMIT_MS,
+    });
   }
 }

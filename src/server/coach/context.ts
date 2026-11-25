@@ -28,6 +28,59 @@ export function renderRecentTrainingMessage(recentTraining: string): string {
   return `${RECENT_TRAINING_OPEN}\n${recentTraining.trim()}\n${RECENT_TRAINING_CLOSE}`;
 }
 
+// The context block is saved inside each athlete message, and the whole
+// conversation is sent on every request, so repeating unchanged notes every
+// turn piled up copies the model had already seen. Notes are written out in
+// full only when they differ from the newest copy still in view; otherwise the
+// block says they're unchanged. The notes tools replace the whole text, so the
+// current version must always be somewhere the model can read it.
+const NOTES_TAGS = {
+  general: ["<general_coach_notes>", "</general_coach_notes>"],
+  plan: ["<plan_notes>", "</plan_notes>"],
+} as const;
+const NOTES_UNCHANGED = "unchanged since they were last shown in this conversation.";
+
+function wrapNotes(kind: keyof typeof NOTES_TAGS, notes: string): string {
+  const [open, close] = NOTES_TAGS[kind];
+  return `${open}\n${notes.trim()}\n${close}`;
+}
+
+type HistoryMessage = { role: string; content: unknown };
+
+/**
+ * The notes as most recently written out in an athlete message of `messages`
+ * (the conversation the model will see), or null when no copy is in view.
+ */
+export function lastShownNotes(
+  messages: readonly HistoryMessage[],
+  kind: keyof typeof NOTES_TAGS
+): string | null {
+  const [open, close] = NOTES_TAGS[kind];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== "user" || !Array.isArray(m.content)) continue;
+    for (const block of m.content as { type?: string; text?: string }[]) {
+      if (block.type !== "text" || typeof block.text !== "string") continue;
+      const start = block.text.indexOf(`${open}\n`);
+      if (start < 0) continue;
+      const end = block.text.indexOf(`\n${close}`, start);
+      if (end < 0) continue;
+      return block.text.slice(start + open.length + 1, end);
+    }
+  }
+  return null;
+}
+
+/** True when `notes` match the newest copy the model can already see. */
+export function notesInView(
+  messages: readonly HistoryMessage[],
+  kind: keyof typeof NOTES_TAGS,
+  notes: string
+): boolean {
+  const trimmed = notes.trim();
+  return trimmed !== "" && lastShownNotes(messages, kind) === trimmed;
+}
+
 export function renderContextPrefix(params: {
   today: string;
   units: "mi" | "km";
@@ -43,6 +96,10 @@ export function renderContextPrefix(params: {
   coldStartPlanId?: string | null;
   /** Set when the previous turn escalated to deep planning. */
   deepPlanning?: boolean;
+  /** The general notes, as they are now, are already in view earlier in the conversation. */
+  coachNotesShown?: boolean;
+  /** The plan notes, as they are now, are already in view earlier in the conversation. */
+  planNotesShown?: boolean;
 }): string {
   const lines: string[] = [];
   lines.push(`<context>`);
@@ -60,13 +117,21 @@ export function renderContextPrefix(params: {
   }
   if (params.coachNotes.trim()) {
     lines.push(``);
-    lines.push(`General coach notes:`);
-    lines.push(params.coachNotes.trim());
+    if (params.coachNotesShown) {
+      lines.push(`General coach notes: ${NOTES_UNCHANGED}`);
+    } else {
+      lines.push(`General coach notes:`);
+      lines.push(wrapNotes("general", params.coachNotes));
+    }
   }
   if (params.planCoachNotes?.trim()) {
     lines.push(``);
-    lines.push(`Plan notes (this plan only):`);
-    lines.push(params.planCoachNotes.trim());
+    if (params.planNotesShown) {
+      lines.push(`Plan notes (this plan only): ${NOTES_UNCHANGED}`);
+    } else {
+      lines.push(`Plan notes (this plan only):`);
+      lines.push(wrapNotes("plan", params.planCoachNotes));
+    }
   }
   if (params.fromLabel) {
     lines.push(``);

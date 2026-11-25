@@ -163,19 +163,19 @@ describe("withCacheBreakpoint", () => {
 
   it("puts it on the user message before a trailing system message", () => {
     const out = withCacheBreakpoint([human("a"), training, callTool, toolResult, training]);
-    expect(cacheOf(out[3])).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(cacheOf(out[3])).toEqual({ type: "ephemeral" });
     expect(out[4]).toEqual(training);
     expect(out.filter((m) => cacheOf(m))).toHaveLength(1);
   });
 
   it("skips system messages when the history ends in a user message", () => {
     const out = withCacheBreakpoint([human("a"), training, reply("b"), human("c")]);
-    expect(cacheOf(out[2])).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(cacheOf(out[2])).toEqual({ type: "ephemeral" });
   });
 
   it("never marks a system message", () => {
     const out = withCacheBreakpoint([human("a"), training, human("c")]);
-    expect(cacheOf(out[0])).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(cacheOf(out[0])).toEqual({ type: "ephemeral" });
     expect(out[1]).toEqual(training);
   });
 });

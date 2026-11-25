@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { renderContextPrefix, renderRecentTrainingMessage } from "../context";
+import {
+  renderContextPrefix,
+  renderRecentTrainingMessage,
+  lastShownNotes,
+  notesInView,
+} from "../context";
 import { routeLabel } from "@/lib/route-label";
 
 describe("routeLabel", () => {
@@ -56,6 +61,61 @@ describe("renderContextPrefix", () => {
     expect(out).not.toContain("Active plan:");
     expect(out).not.toContain("coach notes:");
     expect(out).not.toContain("opened coach from:");
+  });
+});
+
+describe("notes in the context block", () => {
+  const base = {
+    today: "2026-11-25",
+    units: "mi" as const,
+    activePlan: null,
+    fromLabel: null,
+  };
+  const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+
+  it("writes notes out in full, inside tags, when they aren't in view", () => {
+    const out = renderContextPrefix({
+      ...base,
+      coachNotes: "Prefers mornings.",
+      planCoachNotes: "Goal: sub-1:10 half.",
+    });
+    expect(out).toContain("General coach notes:\n<general_coach_notes>\nPrefers mornings.\n</general_coach_notes>");
+    expect(out).toContain("Plan notes (this plan only):\n<plan_notes>\nGoal: sub-1:10 half.\n</plan_notes>");
+  });
+
+  it("says unchanged instead of repeating notes already in view", () => {
+    const out = renderContextPrefix({
+      ...base,
+      coachNotes: "Prefers mornings.",
+      planCoachNotes: "Goal: sub-1:10 half.",
+      coachNotesShown: true,
+      planNotesShown: true,
+    });
+    expect(out).toContain("General coach notes: unchanged since they were last shown");
+    expect(out).toContain("Plan notes (this plan only): unchanged since they were last shown");
+    expect(out).not.toContain("Prefers mornings.");
+    expect(out).not.toContain("<plan_notes>");
+  });
+
+  it("finds the newest copy written out, skipping messages that said unchanged", () => {
+    const older = renderContextPrefix({ ...base, coachNotes: "Old notes." });
+    const newer = renderContextPrefix({ ...base, coachNotes: "New notes.\n\nSecond paragraph." });
+    const unchanged = renderContextPrefix({ ...base, coachNotes: "x", coachNotesShown: true });
+    const history = [user(older), { role: "assistant", content: [] }, user(newer), user(unchanged)];
+    expect(lastShownNotes(history, "general")).toBe("New notes.\n\nSecond paragraph.");
+    expect(notesInView(history, "general", "New notes.\n\nSecond paragraph.\n")).toBe(true);
+    // An older copy matching doesn't count: the model's newest copy says otherwise.
+    expect(notesInView(history, "general", "Old notes.")).toBe(false);
+    // Nor does the start of the newest copy.
+    expect(notesInView(history, "general", "New notes.")).toBe(false);
+  });
+
+  it("reads only athlete messages, and treats no copy or no notes as not in view", () => {
+    const shown = renderContextPrefix({ ...base, coachNotes: "Notes." });
+    expect(notesInView([{ role: "assistant", content: [{ type: "text", text: shown }] }], "general", "Notes.")).toBe(false);
+    expect(notesInView([], "general", "Notes.")).toBe(false);
+    expect(notesInView([user(shown)], "general", "")).toBe(false);
+    expect(notesInView([user(shown)], "plan", "Notes.")).toBe(false);
   });
 });
 
