@@ -103,41 +103,42 @@ export function WeekAgendaRows({
       })}
       {showWeekTotal && (planned.run > 0 || planned.bike > 0) && (
         <div className={styles.weekTotal}>
-          {shown.map((sport) => (
-            <div key={sport} className={styles.sportTotal} data-sport={sport}>
-              <div className={styles.totalRow}>
-                <span className={styles.totalLabel}>
-                  {estimating ? "Estimated " : ""}
-                  {SPORT_LABEL[sport]} total
-                </span>
-                <span className={styles.totalValue}>
-                  {estimating
-                    ? `${formatDistance(estimated[sport], units)} ${units}`
-                    : planned[sport] > 0
-                      ? `${formatDistance(planned[sport], units)} ${units}`
-                      : "—"}
-                </span>
+          {shown.map((sport) => {
+            const fmt = (m: number) => `${formatDistance(m, units)} ${units}`;
+            // The first line is bold. On the active plan that's what's been
+            // done so far, then where the week is heading, then the plan.
+            const lines: [string, string][] = estimating
+              ? [
+                  [`Completed ${SPORT_NOUN[sport]}`, fmt(completed[sport])],
+                  [`Estimated ${SPORT_NOUN[sport]} total`, fmt(estimated[sport])],
+                  ...(planned[sport] > 0
+                    ? [[`Planned ${SPORT_NOUN[sport]}`, fmt(planned[sport])] as [string, string]]
+                    : []),
+                ]
+              : [
+                  [
+                    `${SPORT_LABEL[sport]} total`,
+                    planned[sport] > 0 ? fmt(planned[sport]) : "—",
+                  ],
+                  ...(completed[sport] > 0
+                    ? [[`Completed ${SPORT_NOUN[sport]}`, fmt(completed[sport])] as [string, string]]
+                    : []),
+                ];
+            return (
+              <div key={sport} className={styles.sportTotal} data-sport={sport}>
+                {lines.map(([label, value], i) => (
+                  <div key={label} className={styles.totalRow}>
+                    <span className={i === 0 ? styles.totalLabel : styles.completedLabel}>
+                      {label}
+                    </span>
+                    <span className={i === 0 ? styles.totalValue : styles.completedValue}>
+                      {value}
+                    </span>
+                  </div>
+                ))}
               </div>
-              {completed[sport] > 0 && (
-                <div className={styles.totalRow}>
-                  <span className={styles.completedLabel}>
-                    Completed {SPORT_NOUN[sport]}
-                  </span>
-                  <span className={styles.completedValue}>
-                    {formatDistance(completed[sport], units) ?? "—"} {units}
-                  </span>
-                </div>
-              )}
-              {estimating && planned[sport] > 0 && (
-                <div className={styles.totalRow}>
-                  <span className={styles.completedLabel}>Planned {SPORT_NOUN[sport]}</span>
-                  <span className={styles.completedValue}>
-                    {formatDistance(planned[sport], units)} {units}
-                  </span>
-                </div>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

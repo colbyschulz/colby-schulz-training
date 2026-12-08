@@ -135,14 +135,15 @@ describe("WeekAgendaRows estimated total", () => {
         ["2026-06-03", [run("a2", 9000)]],
       ])
     );
-    expect(total).toHaveTextContent("Estimated Run total25.0 km");
-    expect(total).toHaveTextContent("Completed run15.0 km");
-    expect(total).toHaveTextContent("Planned run33.0 km");
+    // Completed leads (the bold line), then the estimate, then the plan.
+    expect(total).toHaveTextContent(
+      "Completed run15.0 kmEstimated run total25.0 kmPlanned run33.0 km"
+    );
   });
 
   it("keeps today's plan until a run is logged, and drops it once both are", () => {
     expect(renderWeek(new Map([[monday, [run("a1", 6000)]]]))).toHaveTextContent(
-      "Estimated Run total26.0 km"
+      "Estimated run total26.0 km"
     );
     cleanup();
     expect(
@@ -152,6 +153,6 @@ describe("WeekAgendaRows estimated total", () => {
           ["2026-06-03", [run("a2", 9000), run("a3", 3000)]],
         ])
       )
-    ).toHaveTextContent("Estimated Run total24.0 km");
+    ).toHaveTextContent("Estimated run total24.0 km");
   });
 });
