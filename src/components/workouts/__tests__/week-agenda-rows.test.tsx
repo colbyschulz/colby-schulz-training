@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { describe, it, expect, vi, beforeAll } from "vitest";
+import { render, screen, cleanup } from "@testing-library/react";
 import { WeekAgendaRows } from "../week-agenda-rows";
 import type { WorkoutRow } from "@/types/plans";
 
@@ -84,5 +84,74 @@ describe("WeekAgendaRows week total", () => {
     expect(run).toHaveTextContent("Completed run8.2 km");
     expect(ride).toHaveTextContent("Ride total40.0 km");
     expect(ride).toHaveTextContent("Completed ride41.0 km");
+  });
+});
+
+describe("WeekAgendaRows estimated total", () => {
+  beforeAll(() => {
+    // jsdom has no scrollIntoView; the active plan scrolls to today.
+    Element.prototype.scrollIntoView = vi.fn();
+  });
+
+  const monday = "2026-06-01";
+  const run = (id: string, meters: number) =>
+    ({ id, strava_id: id, name: "Run", type: "Run", distance_meters: String(meters) }) as never;
+  const byDate = new Map<string, WorkoutRow>([
+    [monday, makeWorkout({ date: monday, distance_meters: "8000" })],
+    ["2026-06-02", makeWorkout({ id: "w2", date: "2026-06-02", distance_meters: "5000" })],
+    [
+      "2026-06-03",
+      makeWorkout({
+        id: "w3",
+        date: "2026-06-03",
+        distance_meters: "10000",
+        secondary: { type: "easy", distance_km: 4 },
+      }),
+    ],
+    ["2026-06-04", makeWorkout({ id: "w4", date: "2026-06-04", distance_meters: "6000" })],
+  ]);
+
+  function renderWeek(activitiesByDate: Map<string, never[]>) {
+    const { container } = render(
+      <WeekAgendaRows
+        monday={monday}
+        byDate={byDate}
+        activitiesByDate={activitiesByDate}
+        today="2026-06-03"
+        units="km"
+        planSport="run"
+        isActivePlan={true}
+      />
+    );
+    return container.querySelector('[data-sport="run"]');
+  }
+
+  it("counts actuals for past days, a missed day as 0, and the plan ahead", () => {
+    // Mon: ran 6 of 8. Tue: missed 5. Wed (today, a double): first run of 9
+    // logged, the 4 km second run still to come. Thu: 6 planned.
+    const total = renderWeek(
+      new Map([
+        [monday, [run("a1", 6000)]],
+        ["2026-06-03", [run("a2", 9000)]],
+      ])
+    );
+    expect(total).toHaveTextContent("Estimated Run total25.0 km");
+    expect(total).toHaveTextContent("Completed run15.0 km");
+    expect(total).toHaveTextContent("Planned run33.0 km");
+  });
+
+  it("keeps today's plan until a run is logged, and drops it once both are", () => {
+    expect(renderWeek(new Map([[monday, [run("a1", 6000)]]]))).toHaveTextContent(
+      "Estimated Run total26.0 km"
+    );
+    cleanup();
+    expect(
+      renderWeek(
+        new Map([
+          [monday, [run("a1", 6000)]],
+          ["2026-06-03", [run("a2", 9000), run("a3", 3000)]],
+        ])
+      )
+    ).toHaveTextContent("Estimated Run total24.0 km");
   });
 });

@@ -53,6 +53,20 @@ export function dayMeters(w: VolumeRow, planSport: string): number {
   return primaryMeters(w, planSport) + secondaryMeters(w, planSport);
 }
 
+/**
+ * The day's sessions in one sport, in order (primary, then secondary), as
+ * planned meters. A session planned by time alone is still listed, at 0, so
+ * a logged activity counts as doing it rather than the session after it.
+ */
+export function sessionMeters(w: VolumeRow, sport: string): number[] {
+  const sessions: number[] = [];
+  if (countsTowardVolume(w, sport)) sessions.push(primaryMeters(w, sport));
+  if (w.secondary && countsTowardVolume({ sport: secondarySport(w) }, sport)) {
+    sessions.push(secondaryMeters(w, sport));
+  }
+  return sessions;
+}
+
 export function weeklyMileage(
   workouts: WorkoutRow[],
   units: "mi" | "km",

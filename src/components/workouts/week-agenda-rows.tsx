@@ -2,7 +2,7 @@
 import { useRef, useEffect } from "react";
 import { addDays } from "@/lib/dates";
 import { formatDistance } from "@/lib/format";
-import { dayMeters } from "@/lib/plan-stats";
+import { sessionMeters } from "@/lib/plan-stats";
 import { activitySport, type Sport } from "@/lib/activity-sport";
 import { WorkoutDayCard } from "./workout-day-card";
 import type { WorkoutRow } from "@/types/plans";
@@ -10,6 +10,9 @@ import type { Activity } from "@/types/strava";
 import styles from "./week-agenda-rows.module.scss";
 
 const SPORT_LABEL: Record<Sport, string> = { run: "Run", bike: "Ride" };
+const SPORT_NOUN: Record<Sport, string> = { run: "run", bike: "ride" };
+
+const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 
 interface Props {
   monday: string;
@@ -46,17 +49,32 @@ export function WeekAgendaRows({
 
   // Runs and rides are totalled apart, so one never inflates the other. A
   // Strava activity that is neither (a walk, a swim) counts toward nothing.
+  //
+  // The estimate is where the week will end up: what was actually done on
+  // past days (a missed day counts 0), the plan for days ahead, and for today
+  // what's been logged plus any planned session not yet logged, so a double
+  // day keeps its second run until it's done.
+  const estimating = isActivePlan && activitiesByDate != null;
   const planned: Record<Sport, number> = { run: 0, bike: 0 };
   const completed: Record<Sport, number> = { run: 0, bike: 0 };
+  const estimated: Record<Sport, number> = { run: 0, bike: 0 };
   for (const d of days) {
     const w = byDate.get(d);
-    if (w) {
-      planned.run += dayMeters(w, "run");
-      planned.bike += dayMeters(w, "bike");
-    }
+    const actual: Record<Sport, number> = { run: 0, bike: 0 };
+    const logged: Record<Sport, number> = { run: 0, bike: 0 };
     for (const act of activitiesByDate?.get(d) ?? []) {
       const sport = activitySport(act.type);
-      if (sport) completed[sport] += act.distance_meters == null ? 0 : Number(act.distance_meters);
+      if (!sport) continue;
+      actual[sport] += act.distance_meters == null ? 0 : Number(act.distance_meters);
+      logged[sport] += 1;
+    }
+    for (const sport of ["run", "bike"] as const) {
+      const sessions = w ? sessionMeters(w, sport) : [];
+      planned[sport] += sum(sessions);
+      completed[sport] += actual[sport];
+      if (d < today) estimated[sport] += actual[sport];
+      else if (d > today) estimated[sport] += sum(sessions);
+      else estimated[sport] += actual[sport] + sum(sessions.slice(logged[sport]));
     }
   }
   const sports: Sport[] = planSport === "bike" ? ["bike", "run"] : ["run", "bike"];
@@ -88,18 +106,33 @@ export function WeekAgendaRows({
           {shown.map((sport) => (
             <div key={sport} className={styles.sportTotal} data-sport={sport}>
               <div className={styles.totalRow}>
-                <span className={styles.totalLabel}>{SPORT_LABEL[sport]} total</span>
+                <span className={styles.totalLabel}>
+                  {estimating ? "Estimated " : ""}
+                  {SPORT_LABEL[sport]} total
+                </span>
                 <span className={styles.totalValue}>
-                  {planned[sport] > 0 ? `${formatDistance(planned[sport], units)} ${units}` : "—"}
+                  {estimating
+                    ? `${formatDistance(estimated[sport], units)} ${units}`
+                    : planned[sport] > 0
+                      ? `${formatDistance(planned[sport], units)} ${units}`
+                      : "—"}
                 </span>
               </div>
               {completed[sport] > 0 && (
                 <div className={styles.totalRow}>
                   <span className={styles.completedLabel}>
-                    Completed {sport === "bike" ? "ride" : "run"}
+                    Completed {SPORT_NOUN[sport]}
                   </span>
                   <span className={styles.completedValue}>
                     {formatDistance(completed[sport], units) ?? "—"} {units}
+                  </span>
+                </div>
+              )}
+              {estimating && planned[sport] > 0 && (
+                <div className={styles.totalRow}>
+                  <span className={styles.completedLabel}>Planned {SPORT_NOUN[sport]}</span>
+                  <span className={styles.completedValue}>
+                    {formatDistance(planned[sport], units)} {units}
                   </span>
                 </div>
               )}
